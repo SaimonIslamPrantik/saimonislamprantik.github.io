@@ -2123,10 +2123,196 @@
       }
     }
 
-    /* ================= HLS & LIVE PROFILE HELPERS ================= */
+    /* ================= HLS, LIVE PROFILE & MULTITHREADED STREAMING ENGINE ================= */
     function isHlsUrl(url) {
       if (!url || typeof url !== 'string') return false;
       return url.trim().toLowerCase().includes('.m3u8');
+    }
+
+    function parseVideoUrls(videoField) {
+      if (!videoField) return [];
+      let list = [];
+      if (Array.isArray(videoField)) {
+        list = videoField.map(u => String(u).trim()).filter(Boolean);
+      } else if (typeof videoField === 'string') {
+        const trimmed = videoField.trim();
+        if (!trimmed) return [];
+        if (trimmed.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+              list = parsed.map(u => String(u).trim()).filter(Boolean);
+            }
+          } catch (e) {}
+        }
+        if (list.length === 0) list = [trimmed];
+      }
+      return Array.from(new Set(list));
+    }
+
+    async function probeSingleVideoUrl(url, timeoutMs = 3500) {
+      const start = performance.now();
+      const isHls = isHlsUrl(url);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const headers = isHls ? {} : { Range: 'bytes=0-131071' };
+        const res = await fetch(url, {
+          method: 'GET',
+          headers,
+          cache: 'no-store',
+          signal: controller.signal
+        });
+
+        if (!res.ok) {
+          clearTimeout(timer);
+          return { url, ok: false, score: -1, elapsedMs: Infinity };
+        }
+
+        if (isHls) {
+          const text = await res.text();
+          // If media playlist lists segments, also sample first 128KB of first segment for true CDN speed
+          const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+          if (lines.length > 0 && !lines[0].toLowerCase().includes('.m3u8')) {
+            try {
+              const segUrl = new URL(lines[0], url).href;
+              const segRes = await fetch(segUrl, {
+                method: 'GET',
+                headers: { Range: 'bytes=0-131071' },
+                cache: 'no-store',
+                signal: controller.signal
+              });
+              if (segRes.ok && segRes.body && segRes.body.getReader) {
+                const reader = segRes.body.getReader();
+                let segBytes = 0;
+                while (segBytes < 131072) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  segBytes += value ? value.byteLength : 0;
+                }
+              }
+            } catch (e) {}
+          }
+          const elapsedMs = Math.max(1, performance.now() - start);
+          clearTimeout(timer);
+          controller.abort();
+          return { url, ok: true, score: 1000000 / elapsedMs, elapsedMs };
+        } else {
+          if (res.body && res.body.getReader) {
+            const reader = res.body.getReader();
+            let bytes = 0;
+            while (bytes < 131072) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              bytes += value ? value.byteLength : 0;
+            }
+          }
+          const elapsedMs = Math.max(1, performance.now() - start);
+          clearTimeout(timer);
+          controller.abort();
+          return { url, ok: true, score: 1000000 / elapsedMs, elapsedMs };
+        }
+      } catch (err) {
+        clearTimeout(timer);
+        if (err && err.name === 'AbortError') {
+          return { url, ok: false, score: -1, elapsedMs: Infinity };
+        }
+        // Fallback when host blocks CORS on fetch(): probe using a temporary <video> element
+        return probeViaVideoElement(url, timeoutMs, start);
+      }
+    }
+
+    function probeViaVideoElement(url, timeoutMs, startTs) {
+      return new Promise((resolve) => {
+        if (isHlsUrl(url)) {
+          resolve({ url, ok: false, score: -1, elapsedMs: Infinity });
+          return;
+        }
+        const tmp = document.createElement('video');
+        tmp.preload = 'auto';
+        tmp.muted = true;
+        tmp.playsInline = true;
+        let settled = false;
+
+        const cleanup = () => {
+          tmp.removeEventListener('canplay', onSuccess);
+          tmp.removeEventListener('loadeddata', onSuccess);
+          tmp.removeEventListener('error', onError);
+          try {
+            tmp.pause();
+            tmp.removeAttribute('src');
+            tmp.load();
+          } catch (e) {}
+        };
+
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve({ url, ok: false, score: -1, elapsedMs: Infinity });
+        }, timeoutMs);
+
+        const onSuccess = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          const elapsedMs = Math.max(1, performance.now() - startTs);
+          cleanup();
+          resolve({ url, ok: true, score: 1000000 / elapsedMs, elapsedMs });
+        };
+
+        const onError = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          cleanup();
+          resolve({ url, ok: false, score: -1, elapsedMs: Infinity });
+        };
+
+        tmp.addEventListener('canplay', onSuccess, { once: true });
+        tmp.addEventListener('loadeddata', onSuccess, { once: true });
+        tmp.addEventListener('error', onError, { once: true });
+        tmp.src = url;
+      });
+    }
+
+    async function rankVideoMirrors(urls) {
+      if (!urls || urls.length <= 1) return urls ? [...urls] : [];
+      const results = await Promise.all(urls.map(u => probeSingleVideoUrl(u)));
+      results.sort((a, b) => {
+        if (a.ok !== b.ok) return a.ok ? -1 : 1;
+        return b.score - a.score;
+      });
+      return results.map(r => r.url);
+    }
+
+    function pickNextMirrorIndex(rankedMirrors, currentIndex, cooldownMap) {
+      const total = rankedMirrors.length;
+      if (total <= 1) return currentIndex;
+      const now = Date.now();
+
+      for (let offset = 1; offset < total; offset++) {
+        const idx = (currentIndex + offset) % total;
+        const url = rankedMirrors[idx];
+        if ((cooldownMap.get(url) || 0) <= now) {
+          return idx;
+        }
+      }
+
+      // All mirrors are in cooldown: pick the one whose cooldown expires earliest (other than current)
+      let bestIdx = (currentIndex + 1) % total;
+      let earliest = Infinity;
+      for (let offset = 1; offset < total; offset++) {
+        const idx = (currentIndex + offset) % total;
+        const expiry = cooldownMap.get(rankedMirrors[idx]) || 0;
+        if (expiry < earliest) {
+          earliest = expiry;
+          bestIdx = idx;
+        }
+      }
+      cooldownMap.clear();
+      return bestIdx;
     }
 
     function setProfileLiveStatus(isLive) {
@@ -2427,7 +2613,7 @@
       const hasVisibleHlsPost = cachedPosts.some(post => {
         const { isMembersOnly } = parsePostContent(post);
         if (isMembersOnly && !memberUnlocked) return false;
-        return isHlsUrl(post.video_url);
+        return parseVideoUrls(post.video_url).some(isHlsUrl);
       });
       setProfileLiveStatus(hasVisibleHlsPost);
 
@@ -2548,15 +2734,17 @@
           `;
         }
 
-        if (post.video_url) {
+        const videoUrls = parseVideoUrls(post.video_url);
+        if (videoUrls.length > 0) {
           const playerId = `player-${post.id}`;
-          if (isHlsUrl(post.video_url)) {
+          const encodedUrls = escapeHTML(JSON.stringify(videoUrls));
+          if (videoUrls.some(isHlsUrl)) {
             const chatFrameId = !divcordIdAssigned ? 'divcord-chat' : `divcord-chat-${post.id}`;
             divcordIdAssigned = true;
 
             mediaHtml += `
               <div class="hls-live-layout" id="hls-layout-${post.id}">
-                <div class="cozy-player-wrapper is-hls" id="${playerId}" data-hls-url="${escapeHTML(post.video_url)}">
+                <div class="cozy-player-wrapper is-hls" id="${playerId}" data-hls-url="${escapeHTML(videoUrls[0])}" data-hls-urls="${encodedUrls}">
                   <div class="hls-status-pill">
                     <span class="hls-dot"></span>
                     <span class="hls-status-text">LIVE</span>
@@ -2607,11 +2795,12 @@
               </div>
             `;
           } else {
+            const initialSrcAttr = videoUrls.length === 1 ? `src="${escapeHTML(videoUrls[0])}"` : '';
             mediaHtml += `
               <div>
-                <div class="cozy-player-wrapper" id="${playerId}">
+                <div class="cozy-player-wrapper" id="${playerId}" data-video-urls="${encodedUrls}">
                   <div class="player-center-play"><i class="fa-solid fa-play"></i></div>
-                  <video class="cozy-video-element" src="${escapeHTML(post.video_url)}" playsinline preload="metadata"></video>
+                  <video class="cozy-video-element" ${initialSrcAttr} playsinline preload="metadata"></video>
                   <div class="cozy-controls-bar">
                     <div class="progress-track"><div class="progress-fill"></div></div>
                     <div class="controls-row">
@@ -2812,13 +3001,18 @@
       await supabaseClient.from('posts').update({ votes: newTotal }).eq('id', postId);
     }
 
-    /* ================= HLS LIVE VIDEO PLAYER ================= */
+    /* ================= HLS LIVE VIDEO PLAYER (WITH MULTITHREADED MIRRORS) ================= */
     function setupHlsPlayer(hlsLayout) {
       const wrapper = hlsLayout.querySelector('.cozy-player-wrapper.is-hls');
       const chatFrame = hlsLayout.querySelector('.divcord-chat-frame');
       const chatToggleBtn = hlsLayout.querySelector('.hls-fs-chat-btn');
       const chatMinimizeBtn = hlsLayout.querySelector('.hls-chat-minimize-btn');
-      const hlsUrl = wrapper.getAttribute('data-hls-url');
+
+      const parsedUrls = parseVideoUrls(wrapper.getAttribute('data-hls-urls'));
+      const fallbackSingle = wrapper.getAttribute('data-hls-url');
+      const mirrors = parsedUrls.length ? parsedUrls : (fallbackSingle ? [fallbackSingle] : []);
+      if (mirrors.length === 0) return;
+
       const video = wrapper.querySelector('video');
       const playBtn = wrapper.querySelector('.btn-play-toggle');
       const centerPlay = wrapper.querySelector('.player-center-play');
@@ -2840,6 +3034,18 @@
       let mediaRecoveryAttempts = 0;
       let networkRecoveryAttempts = 0;
       let isScrubbing = false;
+
+      let rankedMirrors = [...mirrors];
+      let currentMirrorIndex = 0;
+      let activeUrl = rankedMirrors[0];
+      let sourceInitialized = false;
+      let hasUserInteracted = false;
+      let switching = false;
+      let consecutiveHostErrors = 0;
+      const hostCooldownUntil = new Map();
+      let stallTimer = null;
+      let waitStartedAt = null;
+      let stallHistory = [];
 
       initDivcordChat(chatFrame);
 
@@ -2876,6 +3082,13 @@
 
       function hideStreamError() {
         errorOverlay.classList.remove('active');
+      }
+
+      function clearStallDetection() {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
       }
 
       function setLiveMode(live) {
@@ -2915,7 +3128,54 @@
         goLiveBtn.classList.remove('visible');
       }
 
-      function initHlsSource() {
+      function switchToNextHlsMirror(reason) {
+        if (rankedMirrors.length <= 1 || switching) return false;
+
+        switching = true;
+        clearStallDetection();
+        waitStartedAt = null;
+        stallHistory = [];
+        hostCooldownUntil.set(activeUrl, Date.now() + 30000);
+
+        const nextIdx = pickNextMirrorIndex(rankedMirrors, currentMirrorIndex, hostCooldownUntil);
+        currentMirrorIndex = nextIdx;
+        const nextUrl = rankedMirrors[currentMirrorIndex];
+        activeUrl = nextUrl;
+
+        const resumeTime = !isLiveStream && isFinite(video.currentTime) ? video.currentTime : 0;
+        const shouldPlay = !video.paused && !video.ended;
+        const wasMuted = video.muted;
+        const prevVol = video.volume;
+
+        initHlsSource(nextUrl, () => {
+          if (!isLiveStream && resumeTime > 0 && isFinite(video.duration) && resumeTime < video.duration) {
+            try { video.currentTime = resumeTime; } catch (e) {}
+          }
+          video.muted = wasMuted;
+          video.volume = prevVol;
+          switching = false;
+          if (shouldPlay) {
+            video.play().catch(() => {});
+          }
+        });
+
+        return true;
+      }
+
+      function handleFatalHostFailure() {
+        if (rankedMirrors.length > 1 && consecutiveHostErrors < rankedMirrors.length - 1) {
+          consecutiveHostErrors++;
+          switching = false;
+          switchToNextHlsMirror('fatal-error');
+        } else {
+          switching = false;
+          showStreamError('Stream is offline or unreachable.');
+        }
+      }
+
+      function initHlsSource(targetUrl = activeUrl, onReadyCb = null) {
+        sourceInitialized = true;
+        activeUrl = targetUrl;
         hideStreamError();
         mediaRecoveryAttempts = 0;
         networkRecoveryAttempts = 0;
@@ -2925,6 +3185,18 @@
           hls = null;
         }
 
+        if (!isHlsUrl(targetUrl)) {
+          setLiveMode(false);
+          const onMeta = () => {
+            switching = false;
+            if (onReadyCb) onReadyCb();
+          };
+          video.addEventListener('loadedmetadata', onMeta, { once: true });
+          video.src = targetUrl;
+          video.load();
+          return;
+        }
+
         if (window.Hls && Hls.isSupported()) {
           hls = new Hls({
             lowLatencyMode: true,
@@ -2932,11 +3204,17 @@
             maxBufferLength: 12
           });
 
-          hls.loadSource(hlsUrl);
+          hls.loadSource(targetUrl);
           hls.attachMedia(video);
 
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             hideStreamError();
+            switching = false;
+            if (onReadyCb) {
+              const cb = onReadyCb;
+              onReadyCb = null;
+              cb();
+            }
           });
 
           hls.on(Hls.Events.LEVEL_LOADED, (event, data) => {
@@ -2948,29 +3226,46 @@
           hls.on(Hls.Events.ERROR, (event, data) => {
             if (!data.fatal) return;
 
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 2) {
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 1) {
               networkRecoveryAttempts++;
               setTimeout(() => {
                 if (hls) hls.startLoad();
-              }, 1000);
-            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 2) {
+              }, 800);
+            } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 1) {
               mediaRecoveryAttempts++;
               hls.recoverMediaError();
             } else {
-              showStreamError('Stream is offline or unreachable.');
+              handleFatalHostFailure();
             }
           });
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-          video.src = hlsUrl;
+          video.src = targetUrl;
           video.addEventListener('loadedmetadata', () => {
             setLiveMode(!isFinite(video.duration));
-          });
-          video.addEventListener('error', () => {
-            showStreamError('Stream is offline or unreachable.');
-          });
+            switching = false;
+            if (onReadyCb) {
+              const cb = onReadyCb;
+              onReadyCb = null;
+              cb();
+            }
+          }, { once: true });
+          video.addEventListener('error', handleFatalHostFailure, { once: true });
         } else {
           showStreamError('HLS playback is not supported in this browser.');
         }
+      }
+
+      function scheduleStallFailover() {
+        if (rankedMirrors.length <= 1 || stallTimer || switching) return;
+        if (video.paused || video.ended || video.seeking || isScrubbing) return;
+        if (!waitStartedAt) waitStartedAt = performance.now();
+
+        stallTimer = setTimeout(() => {
+          stallTimer = null;
+          if (!video.paused && !video.ended && !video.seeking && !isScrubbing && video.readyState < 3) {
+            switchToNextHlsMirror('buffering-timeout');
+          }
+        }, 2800);
       }
 
       function updatePlayState(isPlaying) {
@@ -2984,6 +3279,10 @@
       }
 
       function togglePlay() {
+        hasUserInteracted = true;
+        if (!sourceInitialized) {
+          initHlsSource(activeUrl);
+        }
         if (video.paused || video.ended) {
           if (isLiveStream) {
             const edge = getLiveEdge();
@@ -3003,6 +3302,50 @@
         }
       });
 
+      video.addEventListener('waiting', scheduleStallFailover);
+      video.addEventListener('stalled', scheduleStallFailover);
+      video.addEventListener('seeking', () => {
+        clearStallDetection();
+        waitStartedAt = null;
+      });
+
+      video.addEventListener('playing', () => {
+        consecutiveHostErrors = 0;
+        clearStallDetection();
+        if (waitStartedAt) {
+          const stallDur = performance.now() - waitStartedAt;
+          waitStartedAt = null;
+          if (stallDur > 500 && rankedMirrors.length > 1) {
+            const now = Date.now();
+            stallHistory.push(now);
+            stallHistory = stallHistory.filter(ts => now - ts < 15000);
+            if (stallHistory.length >= 3) {
+              switchToNextHlsMirror('chronic-buffering');
+            }
+          }
+        }
+        updatePlayState(true);
+      });
+
+      video.addEventListener('canplay', () => {
+        consecutiveHostErrors = 0;
+        clearStallDetection();
+      });
+
+      video.addEventListener('pause', () => {
+        clearStallDetection();
+        waitStartedAt = null;
+        updatePlayState(false);
+        if (isLiveStream) goLiveBtn.classList.add('visible');
+      });
+
+      video.addEventListener('ended', () => {
+        clearStallDetection();
+        waitStartedAt = null;
+        updatePlayState(false);
+        if (!isLiveStream) fill.style.width = '0%';
+      });
+
       playBtn.addEventListener('click', togglePlay);
       centerPlay.addEventListener('click', togglePlay);
       video.addEventListener('click', () => {
@@ -3011,18 +3354,19 @@
       });
       goLiveBtn.addEventListener('click', jumpToLiveEdge);
       retryBtn.addEventListener('click', () => {
-        initHlsSource();
-        video.play().catch(() => {});
-      });
-
-      video.addEventListener('play', () => updatePlayState(true));
-      video.addEventListener('pause', () => {
-        updatePlayState(false);
-        if (isLiveStream) goLiveBtn.classList.add('visible');
-      });
-      video.addEventListener('ended', () => {
-        updatePlayState(false);
-        if (!isLiveStream) fill.style.width = '0%';
+        consecutiveHostErrors = 0;
+        hostCooldownUntil.clear();
+        if (rankedMirrors.length > 1) {
+          rankVideoMirrors(mirrors).then((sorted) => {
+            rankedMirrors = sorted;
+            currentMirrorIndex = 0;
+            initHlsSource(rankedMirrors[0]);
+            video.play().catch(() => {});
+          });
+        } else {
+          initHlsSource(activeUrl);
+          video.play().catch(() => {});
+        }
       });
 
       muteBtn.addEventListener('click', () => {
@@ -3033,6 +3377,10 @@
       });
 
       video.addEventListener('timeupdate', () => {
+        if (video.readyState >= 3) {
+          clearStallDetection();
+          waitStartedAt = null;
+        }
         if (isLiveStream) {
           const edge = getLiveEdge();
           const behind = edge !== null ? Math.max(0, edge - video.currentTime) : 0;
@@ -3119,10 +3467,30 @@
       document.addEventListener('fullscreenchange', updateFsState);
       document.addEventListener('webkitfullscreenchange', updateFsState);
 
-      initHlsSource();
+      if (mirrors.length === 1) {
+        initHlsSource(mirrors[0]);
+      } else {
+        rankVideoMirrors(mirrors).then((sorted) => {
+          rankedMirrors = sorted;
+          const fastest = rankedMirrors[0];
+          if (!sourceInitialized) {
+            currentMirrorIndex = 0;
+            initHlsSource(fastest);
+          } else if (fastest !== activeUrl && video.readyState < 3) {
+            const shouldPlay = !video.paused && !video.ended;
+            currentMirrorIndex = 0;
+            initHlsSource(fastest, () => {
+              if (shouldPlay) video.play().catch(() => {});
+            });
+          } else {
+            const idx = rankedMirrors.indexOf(activeUrl);
+            currentMirrorIndex = idx >= 0 ? idx : 0;
+          }
+        });
+      }
     }
 
-    /* ================= CUSTOM VIDEO PLAYER ================= */
+    /* ================= CUSTOM VIDEO PLAYER (WITH MULTITHREADED MIRRORS) ================= */
     function setupVideoPlayer(wrapper) {
       const video = wrapper.querySelector('video');
       const playBtn = wrapper.querySelector('.btn-play-toggle');
@@ -3134,10 +3502,111 @@
       const timeText = wrapper.querySelector('.time-readout');
       const controlsBar = wrapper.querySelector('.cozy-controls-bar');
 
+      const parsedUrls = parseVideoUrls(wrapper.getAttribute('data-video-urls'));
+      const fallbackSrc = video.getAttribute('src');
+      const mirrors = parsedUrls.length ? parsedUrls : (fallbackSrc ? [fallbackSrc] : []);
+
+      let rankedMirrors = [...mirrors];
+      let currentMirrorIndex = 0;
+      let activeUrl = rankedMirrors[0] || '';
+      let hasUserInteracted = false;
+      let switching = false;
+      let consecutiveErrors = 0;
+      const hostCooldownUntil = new Map();
+      let stallTimer = null;
+      let waitStartedAt = null;
+      let stallHistory = [];
+      let lastObservedTime = 0;
+
       let isScrubbing = false;
       const fsAutoHide = setupFullscreenAutoHide(wrapper, wrapper, () => isScrubbing);
 
       controlsBar.addEventListener('click', (e) => e.stopPropagation());
+
+      function clearStallDetection() {
+        if (stallTimer) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+      }
+
+      function switchToNextMirror(reason) {
+        if (rankedMirrors.length <= 1 || switching) return;
+
+        switching = true;
+        clearStallDetection();
+        waitStartedAt = null;
+        stallHistory = [];
+        hostCooldownUntil.set(activeUrl, Date.now() + 30000);
+
+        currentMirrorIndex = pickNextMirrorIndex(rankedMirrors, currentMirrorIndex, hostCooldownUntil);
+        const nextUrl = rankedMirrors[currentMirrorIndex];
+        activeUrl = nextUrl;
+
+        const resumeTime = isFinite(video.currentTime) ? video.currentTime : 0;
+        const shouldPlay = !video.paused && !video.ended;
+        const wasMuted = video.muted;
+        const prevVol = video.volume;
+
+        const onReady = () => {
+          video.removeEventListener('error', onSwapError);
+          if (resumeTime > 0 && isFinite(video.duration) && resumeTime < video.duration) {
+            try { video.currentTime = resumeTime; } catch (e) {}
+          }
+          video.muted = wasMuted;
+          video.volume = prevVol;
+          lastObservedTime = resumeTime;
+          switching = false;
+          if (shouldPlay) {
+            video.play().catch(() => {});
+          }
+        };
+
+        const onSwapError = () => {
+          video.removeEventListener('loadedmetadata', onReady);
+          switching = false;
+        };
+
+        video.addEventListener('loadedmetadata', onReady, { once: true });
+        video.addEventListener('error', onSwapError, { once: true });
+        video.src = nextUrl;
+        video.load();
+      }
+
+      function scheduleStallFailover() {
+        if (rankedMirrors.length <= 1 || stallTimer || switching) return;
+        if (video.paused || video.ended || video.seeking || isScrubbing) return;
+        if (!waitStartedAt) waitStartedAt = performance.now();
+
+        stallTimer = setTimeout(() => {
+          stallTimer = null;
+          if (!video.paused && !video.ended && !video.seeking && !isScrubbing && video.readyState < 3) {
+            switchToNextMirror('buffering-timeout');
+          }
+        }, 2500);
+      }
+
+      if (mirrors.length > 1) {
+        rankVideoMirrors(mirrors).then((sorted) => {
+          rankedMirrors = sorted;
+          const fastest = rankedMirrors[0];
+          if (!hasUserInteracted) {
+            currentMirrorIndex = 0;
+            activeUrl = fastest;
+            video.src = fastest;
+          } else if (fastest !== activeUrl && video.readyState < 3) {
+            const shouldPlay = !video.paused && !video.ended;
+            currentMirrorIndex = 0;
+            activeUrl = fastest;
+            video.src = fastest;
+            video.load();
+            if (shouldPlay) video.play().catch(() => {});
+          } else {
+            const idx = rankedMirrors.indexOf(activeUrl);
+            currentMirrorIndex = idx >= 0 ? idx : 0;
+          }
+        });
+      }
 
       function formatTime(seconds) {
         if (isNaN(seconds) || !isFinite(seconds)) return "0:00";
@@ -3157,6 +3626,10 @@
       }
 
       function togglePlay() {
+        hasUserInteracted = true;
+        if (mirrors.length > 1 && !video.getAttribute('src') && activeUrl) {
+          video.src = activeUrl;
+        }
         if (video.paused || video.ended) {
           video.play().catch(() => {});
         } else {
@@ -3171,9 +3644,54 @@
         togglePlay();
       });
 
+      video.addEventListener('waiting', scheduleStallFailover);
+      video.addEventListener('stalled', scheduleStallFailover);
+      video.addEventListener('seeking', () => {
+        clearStallDetection();
+        waitStartedAt = null;
+      });
+
+      video.addEventListener('error', () => {
+        if (rankedMirrors.length > 1 && consecutiveErrors < rankedMirrors.length) {
+          consecutiveErrors++;
+          switching = false;
+          switchToNextMirror('media-error');
+        }
+      });
+
       video.addEventListener('play', () => updatePlayState(true));
-      video.addEventListener('pause', () => updatePlayState(false));
+      video.addEventListener('playing', () => {
+        consecutiveErrors = 0;
+        clearStallDetection();
+        if (waitStartedAt) {
+          const stallDur = performance.now() - waitStartedAt;
+          waitStartedAt = null;
+          if (stallDur > 450 && rankedMirrors.length > 1) {
+            const now = Date.now();
+            stallHistory.push(now);
+            stallHistory = stallHistory.filter(ts => now - ts < 15000);
+            if (stallHistory.length >= 3) {
+              switchToNextMirror('chronic-buffering');
+            }
+          }
+        }
+        updatePlayState(true);
+      });
+
+      video.addEventListener('canplay', () => {
+        consecutiveErrors = 0;
+        clearStallDetection();
+      });
+
+      video.addEventListener('pause', () => {
+        clearStallDetection();
+        waitStartedAt = null;
+        updatePlayState(false);
+      });
+
       video.addEventListener('ended', () => {
+        clearStallDetection();
+        waitStartedAt = null;
         updatePlayState(false);
         fill.style.width = '0%';
       });
@@ -3184,6 +3702,11 @@
       });
 
       video.addEventListener('timeupdate', () => {
+        if (video.currentTime > lastObservedTime + 0.05 || video.readyState >= 3) {
+          clearStallDetection();
+          waitStartedAt = null;
+          lastObservedTime = video.currentTime;
+        }
         if (video.duration) {
           const pct = (video.currentTime / video.duration) * 100;
           fill.style.width = `${pct}%`;
@@ -3201,6 +3724,7 @@
         const clientX = e.clientX || (e.touches && e.touches[0].clientX);
         const pos = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
         video.currentTime = pos * video.duration;
+        lastObservedTime = video.currentTime;
         fill.style.width = `${pos * 100}%`;
       }
 
