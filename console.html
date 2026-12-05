@@ -310,6 +310,12 @@
       margin-top: 8px;
     }
 
+    .mirror-video-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
     .checkbox-row {
       display: flex;
       align-items: center;
@@ -578,6 +584,21 @@
         <div class="form-group" id="videoFieldGroup" style="display: none;">
           <label>Video Direct MP4 / HLS Link</label>
           <input type="url" id="postVid" class="form-control" placeholder="Paste direct .mp4 or .m3u8 video URL" />
+
+          <label class="checkbox-row" style="margin: 10px 0 4px;">
+            <input type="checkbox" id="multiVideoToggle" onchange="toggleMultiVideoField()" />
+            <span style="text-transform: none; letter-spacing: 0;">Multithreaded Video Streaming (multiple host links for same video)</span>
+          </label>
+
+          <div id="multiVideoContainer" style="display: none; flex-direction: column; gap: 8px; margin-top: 6px; padding: 12px; background: #faf8fd; border: 2px dashed var(--border-crisp);">
+            <div style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600;">
+              Add mirror links from different hosts for the same video. The player automatically picks the fastest host and switches to the next fastest if buffering occurs.
+            </div>
+            <div id="multiVideoInputs" style="display: flex; flex-direction: column; gap: 8px;"></div>
+            <div>
+              <button type="button" class="btn-secondary" onclick="addMirrorVideoInput()">+ Add Mirror Host Link</button>
+            </div>
+          </div>
         </div>
 
         <label class="checkbox-row">
@@ -737,6 +758,27 @@
         return [trimmed];
       }
       return [];
+    }
+
+    function parseVideoUrls(videoField) {
+      if (!videoField) return [];
+      let list = [];
+      if (Array.isArray(videoField)) {
+        list = videoField.map(u => String(u).trim()).filter(Boolean);
+      } else if (typeof videoField === 'string') {
+        const trimmed = videoField.trim();
+        if (!trimmed) return [];
+        if (trimmed.startsWith('[')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+              list = parsed.map(u => String(u).trim()).filter(Boolean);
+            }
+          } catch (e) {}
+        }
+        if (list.length === 0) list = [trimmed];
+      }
+      return Array.from(new Set(list));
     }
 
     /* ================= DATABASE-BACKED PASSWORD LOGIC ================= */
@@ -1100,6 +1142,39 @@
       document.getElementById('videoFieldGroup').style.display = box.checked ? 'flex' : 'none';
     }
 
+    function toggleMultiVideoField() {
+      const box = document.getElementById('multiVideoToggle');
+      const container = document.getElementById('multiVideoContainer');
+      const inputsEl = document.getElementById('multiVideoInputs');
+      container.style.display = box.checked ? 'flex' : 'none';
+      if (box.checked && inputsEl.children.length === 0) {
+        addMirrorVideoInput();
+      }
+    }
+
+    function addMirrorVideoInput(initialValue = '') {
+      const inputsEl = document.getElementById('multiVideoInputs');
+      const row = document.createElement('div');
+      row.className = 'mirror-video-row';
+
+      const input = document.createElement('input');
+      input.type = 'url';
+      input.className = 'form-control mirror-video-input';
+      input.placeholder = 'Paste mirror host .mp4 or .m3u8 URL';
+      input.value = initialValue;
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'btn-secondary btn-danger';
+      removeBtn.title = 'Remove mirror link';
+      removeBtn.innerHTML = '<i class="fa-solid fa-xmark"></i>';
+      removeBtn.onclick = () => row.remove();
+
+      row.appendChild(input);
+      row.appendChild(removeBtn);
+      inputsEl.appendChild(row);
+    }
+
     /* ================= POST MANAGEMENT ================= */
     async function loadAdminPosts() {
       const container = document.getElementById('postsList');
@@ -1134,6 +1209,13 @@
             ? '📷 1 Image'
             : `🖼️ ${images.length} Images (Slide)`;
 
+        const vidUrls = parseVideoUrls(p.video_url);
+        const vidLabel = vidUrls.length === 0
+          ? 'No video'
+          : vidUrls.length === 1
+            ? '🎬 Video'
+            : `🎬 Video (${vidUrls.length} hosts)`;
+
         const item = document.createElement('div');
         item.className = 'admin-list-item';
         item.innerHTML = `
@@ -1146,7 +1228,7 @@
               ${isMembersOnly ? '🔒 Members Only' : '🌐 Public'} | 
               ${isMarkdown ? '📝 Markdown' : 'Plain Text'} | 
               ${imgLabel} | 
-              ${p.video_url ? '🎬 Video' : 'No video'}
+              ${vidLabel}
             </div>
           </div>
           <div style="display: flex; gap: 8px;">
@@ -1179,7 +1261,27 @@
           : JSON.stringify(validUrls);
 
       const hasVid = document.getElementById('videoToggle').checked;
-      const videoUrl = hasVid ? document.getElementById('postVid').value.trim() : null;
+      let videoUrl = null;
+      if (hasVid) {
+        const vidLinks = [];
+        const primaryVid = document.getElementById('postVid').value.trim();
+        if (primaryVid) vidLinks.push(primaryVid);
+
+        if (document.getElementById('multiVideoToggle').checked) {
+          document.querySelectorAll('.mirror-video-input').forEach(inp => {
+            const v = inp.value.trim();
+            if (v) vidLinks.push(v);
+          });
+        }
+
+        const uniqueVidLinks = Array.from(new Set(vidLinks));
+        if (uniqueVidLinks.length === 1) {
+          videoUrl = uniqueVidLinks[0];
+        } else if (uniqueVidLinks.length > 1) {
+          videoUrl = JSON.stringify(uniqueVidLinks);
+        }
+      }
+
       const editId = document.getElementById('editId').value;
 
       if (!rawText) return alert('Post content cannot be empty.');
@@ -1187,7 +1289,7 @@
       const payload = {
         content: rawText,
         image_url: imageValue,
-        video_url: videoUrl || null,
+        video_url: videoUrl,
         is_markdown: useMarkdown,
         is_members_only: isMembersOnly
       };
@@ -1212,7 +1314,7 @@
         const fallbackPayload = {
           content: fallbackContent,
           image_url: imageValue,
-          video_url: videoUrl || null
+          video_url: videoUrl
         };
         if (editId) {
           ({ error } = await db.from('posts').update(fallbackPayload).eq('id', editId));
@@ -1261,15 +1363,31 @@
       
       const toggle = document.getElementById('videoToggle');
       const vidInput = document.getElementById('postVid');
-      const vid = post.video_url || '';
-      if (vid) {
+      const multiToggle = document.getElementById('multiVideoToggle');
+      const multiContainer = document.getElementById('multiVideoContainer');
+      const multiInputs = document.getElementById('multiVideoInputs');
+      multiInputs.innerHTML = '';
+
+      const vidUrls = parseVideoUrls(post.video_url);
+      if (vidUrls.length > 0) {
         toggle.checked = true;
-        vidInput.value = vid;
+        vidInput.value = vidUrls[0];
         document.getElementById('videoFieldGroup').style.display = 'flex';
+
+        if (vidUrls.length > 1) {
+          multiToggle.checked = true;
+          multiContainer.style.display = 'flex';
+          vidUrls.slice(1).forEach(url => addMirrorVideoInput(url));
+        } else {
+          multiToggle.checked = false;
+          multiContainer.style.display = 'none';
+        }
       } else {
         toggle.checked = false;
         vidInput.value = '';
+        multiToggle.checked = false;
         document.getElementById('videoFieldGroup').style.display = 'none';
+        multiContainer.style.display = 'none';
       }
 
       document.getElementById('formHeading').textContent = '✏️ Edit Post';
@@ -1294,6 +1412,9 @@
       document.getElementById('postVid').value = '';
       document.getElementById('videoToggle').checked = false;
       document.getElementById('videoFieldGroup').style.display = 'none';
+      document.getElementById('multiVideoToggle').checked = false;
+      document.getElementById('multiVideoContainer').style.display = 'none';
+      document.getElementById('multiVideoInputs').innerHTML = '';
       document.getElementById('membersOnlyToggle').checked = false;
       clearImages();
     }
