@@ -1079,34 +1079,36 @@
       cursor: pointer;
     }
 
-    /* YouTube Video Stage inside custom player layout (clips YouTube's native UI out completely) */
+    /* YouTube Video Stage inside custom player layout (retains real aspect ratio & clips YouTube UI) */
     .yt-video-stage {
       position: relative;
       width: 100%;
+      max-width: calc(380px * var(--yt-ratio, 1.7777778));
       height: auto;
       min-height: 0;
-      max-height: none;
-      aspect-ratio: 16 / 9;
+      max-height: 380px;
+      aspect-ratio: var(--yt-aspect, 16 / 9);
+      margin: 0 auto;
       background: #000000;
       overflow: hidden;
     }
 
     .cozy-player-wrapper.is-hls .yt-video-stage {
       width: 100%;
-      max-width: calc(75vh * 16 / 9);
+      max-width: calc(75vh * var(--yt-ratio, 1.7777778));
       height: auto;
       min-height: 0;
       max-height: 75vh;
-      aspect-ratio: 16 / 9;
+      aspect-ratio: var(--yt-aspect, 16 / 9);
       margin: 0 auto;
     }
 
     .yt-video-stage iframe {
       position: absolute;
-      top: -100%;
+      top: -150%;
       left: 0;
       width: 100%;
-      height: 300%;
+      height: 400%;
       border: 0;
       display: block;
       pointer-events: none;
@@ -1128,7 +1130,7 @@
     .yt-poster-img {
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
       display: block;
     }
 
@@ -1326,10 +1328,10 @@
     .hls-live-layout:fullscreen .yt-video-stage,
     .hls-live-layout:-webkit-full-screen .yt-video-stage {
       width: 100% !important;
-      max-width: calc(100vh * 16 / 9) !important;
+      max-width: calc(100vh * var(--yt-ratio, 1.7777778)) !important;
       height: auto !important;
       max-height: 100vh !important;
-      aspect-ratio: 16 / 9 !important;
+      aspect-ratio: var(--yt-aspect, 16 / 9) !important;
       margin: auto !important;
     }
 
@@ -1409,7 +1411,7 @@
       }
       .hls-live-layout:fullscreen.fs-chat-open .yt-video-stage,
       .hls-live-layout:-webkit-full-screen.fs-chat-open .yt-video-stage {
-        max-width: calc(44vh * 16 / 9) !important;
+        max-width: calc(44vh * var(--yt-ratio, 1.7777778)) !important;
         max-height: 44vh !important;
       }
       .hls-live-layout:fullscreen.fs-chat-open .hls-chat-panel,
@@ -2209,8 +2211,10 @@
       }
     }
 
-    /* ================= YOUTUBE PARSER & IFRAME API LOADER ================= */
+    /* ================= YOUTUBE PARSER, ASPECT RATIO & IFRAME API LOADER ================= */
     let ytApiPromise = null;
+    const ytAspectCache = new Map();
+
     function ensureYouTubeApiReady() {
       if (window.YT && typeof window.YT.Player === 'function') {
         return Promise.resolve(window.YT);
@@ -2234,6 +2238,57 @@
       });
 
       return ytApiPromise;
+    }
+
+    function normalizeAspectRatio(w, h) {
+      if (!w || !h || w <= 0 || h <= 0) return null;
+      let ratio = w / h;
+      let aspectCss = `${w} / ${h}`;
+      const standards = [
+        [16 / 9, '16 / 9'],
+        [9 / 16, '9 / 16'],
+        [4 / 3, '4 / 3'],
+        [3 / 4, '3 / 4'],
+        [1, '1 / 1'],
+        [21 / 9, '21 / 9']
+      ];
+      for (const [stdVal, stdCss] of standards) {
+        if (Math.abs(ratio - stdVal) < 0.035) {
+          ratio = stdVal;
+          aspectCss = stdCss;
+          break;
+        }
+      }
+      return { ratio, aspectCss };
+    }
+
+    async function fetchYouTubeAspectRatio(videoId) {
+      if (!videoId) return null;
+      if (ytAspectCache.has(videoId)) return ytAspectCache.get(videoId);
+
+      // Querying /shorts/<id> returns the true aspect ratio (9:16, 4:3, 1:1, 16:9, etc.); /watch?v=<id> is fallback
+      const candidates = [
+        `https://www.youtube.com/shorts/${encodeURIComponent(videoId)}`,
+        `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`
+      ];
+
+      for (const targetUrl of candidates) {
+        try {
+          const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(targetUrl)}&format=json`);
+          if (!res.ok) continue;
+          const data = await res.json();
+          const parsed = normalizeAspectRatio(Number(data.width), Number(data.height));
+          if (parsed) {
+            const result = {
+              ...parsed,
+              thumbnailUrl: data.thumbnail_url || ''
+            };
+            ytAspectCache.set(videoId, result);
+            return result;
+          }
+        } catch (e) {}
+      }
+      return null;
     }
 
     function parseYouTubeSource(rawInput) {
@@ -2282,6 +2337,7 @@
           videoId,
           channelId: '',
           isExplicitLiveUrl: false,
+          isShortsUrl: false,
           originalUrl: rawInput
         };
       }
@@ -2294,6 +2350,7 @@
           videoId: '',
           channelId,
           isExplicitLiveUrl: true,
+          isShortsUrl: false,
           originalUrl: rawInput
         };
       }
@@ -2306,6 +2363,7 @@
           videoId: '',
           channelId,
           isExplicitLiveUrl: true,
+          isShortsUrl: false,
           originalUrl: rawInput
         };
       }
@@ -2319,6 +2377,7 @@
           videoId,
           channelId: '',
           isExplicitLiveUrl: true,
+          isShortsUrl: false,
           originalUrl: rawInput
         };
       }
@@ -2333,6 +2392,7 @@
             videoId: '',
             channelId,
             isExplicitLiveUrl: true,
+            isShortsUrl: false,
             originalUrl: rawInput
           };
         }
@@ -2343,6 +2403,7 @@
           videoId,
           channelId: '',
           isExplicitLiveUrl: false,
+          isShortsUrl: parts[0] === 'shorts',
           originalUrl: rawInput
         };
       }
@@ -2355,6 +2416,7 @@
           videoId: vParam,
           channelId: '',
           isExplicitLiveUrl: false,
+          isShortsUrl: false,
           originalUrl: rawInput
         };
       }
@@ -2853,6 +2915,8 @@
       const layoutId = `yt-layout-${postId}-${ytIdx}`;
       const mountId = `yt-mount-${postId}-${ytIdx}`;
       const initialLive = Boolean(yt.isExplicitLiveUrl);
+      const initialRatio = yt.isShortsUrl ? (9 / 16) : (16 / 9);
+      const initialAspect = yt.isShortsUrl ? '9 / 16' : '16 / 9';
       const posterHtml = yt.videoId
         ? `<img class="yt-poster-img" src="https://i.ytimg.com/vi/${escapeHTML(yt.videoId)}/maxresdefault.jpg" alt="" />`
         : '';
@@ -2866,6 +2930,7 @@
             data-yt-video-id="${escapeHTML(yt.videoId)}"
             data-yt-channel-id="${escapeHTML(yt.channelId)}"
             data-yt-explicit-live="${initialLive ? '1' : '0'}"
+            data-yt-ratio="${initialRatio}"
             data-yt-mount-id="${mountId}"
           >
             <div class="hls-status-pill">
@@ -2879,7 +2944,7 @@
               </button>
             </div>
             <div class="player-center-play"><i class="fa-solid fa-play"></i></div>
-            <div class="cozy-video-element yt-video-stage">
+            <div class="cozy-video-element yt-video-stage" style="--yt-aspect: ${initialAspect}; --yt-ratio: ${initialRatio};">
               <div id="${mountId}"></div>
               <div class="yt-poster-cover">${posterHtml}</div>
               <div class="yt-interaction-shield"></div>
@@ -3400,6 +3465,7 @@
     /* ================= YOUTUBE CUSTOM VIDEO & LIVE PLAYER ================= */
     function setupYouTubePlayer(hlsLayout) {
       const wrapper = hlsLayout.querySelector('.yt-player-wrapper');
+      const stage = wrapper.querySelector('.yt-video-stage');
       const chatFrame = hlsLayout.querySelector('.divcord-chat-frame');
       const chatToggleBtn = hlsLayout.querySelector('.hls-fs-chat-btn');
       const chatMinimizeBtn = hlsLayout.querySelector('.hls-chat-minimize-btn');
@@ -3428,6 +3494,8 @@
       let player = null;
       let playerReady = false;
       let isLiveStream = explicitLive;
+      let stageRatio = parseFloat(wrapper.getAttribute('data-yt-ratio')) || (16 / 9);
+      let aspectResolvedForId = '';
       let isPlaying = false;
       let hasStartedPlayback = false;
       let userMuted = false;
@@ -3444,12 +3512,45 @@
       controlsBar.addEventListener('click', (e) => e.stopPropagation());
       errorOverlay.addEventListener('click', (e) => e.stopPropagation());
 
+      function updatePosterFit(imgEl) {
+        if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight) return;
+        const imgRatio = imgEl.naturalWidth / imgEl.naturalHeight;
+        if (Math.abs(imgRatio - stageRatio) < 0.08) {
+          imgEl.style.objectFit = 'contain';
+        } else if (stageRatio > 1.6 && Math.abs(imgRatio - 4 / 3) < 0.08) {
+          imgEl.style.objectFit = 'cover';
+        } else if (stageRatio < 0.8 && imgRatio > 1.2) {
+          imgEl.style.objectFit = 'cover';
+        } else {
+          imgEl.style.objectFit = 'contain';
+        }
+      }
+
+      function applyAspectRatio(info) {
+        if (!info || !stage) return;
+        stageRatio = info.ratio;
+        stage.style.setProperty('--yt-aspect', info.aspectCss);
+        stage.style.setProperty('--yt-ratio', String(info.ratio));
+        const img = posterCover.querySelector('.yt-poster-img');
+        if (img) updatePosterFit(img);
+      }
+
+      function resolveRealAspectRatio(vid) {
+        if (!vid || aspectResolvedForId === vid) return;
+        aspectResolvedForId = vid;
+        fetchYouTubeAspectRatio(vid).then((info) => {
+          if (info) applyAspectRatio(info);
+        });
+      }
+
       function attachPosterFallbacks(imgEl, vid) {
         if (!imgEl || !vid) return;
         imgEl.addEventListener('load', () => {
           if (imgEl.naturalWidth <= 120 && imgEl.src.includes('maxresdefault.jpg')) {
             imgEl.src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+            return;
           }
+          updatePosterFit(imgEl);
         });
         imgEl.addEventListener('error', () => {
           if (imgEl.src.includes('maxresdefault.jpg')) {
@@ -3461,6 +3562,10 @@
       const initialPosterImg = posterCover.querySelector('.yt-poster-img');
       if (initialPosterImg && ytVideoId) {
         attachPosterFallbacks(initialPosterImg, ytVideoId);
+      }
+
+      if (ytVideoId) {
+        resolveRealAspectRatio(ytVideoId);
       }
 
       function ensurePosterForVideoId(vid) {
@@ -3558,6 +3663,7 @@
             if (vd) {
               if (vd.video_id) {
                 ensurePosterForVideoId(vd.video_id);
+                resolveRealAspectRatio(vd.video_id);
               }
               if (typeof vd.isLive === 'boolean') {
                 if (vd.isLive !== isLiveStream) {
@@ -3927,7 +4033,6 @@
         };
 
         if (ytType === 'channel_live' && ytChannelId) {
-          const stage = wrapper.querySelector('.yt-video-stage');
           const mountNode = document.getElementById(mountId);
           const iframe = document.createElement('iframe');
           iframe.id = mountId;
@@ -3941,7 +4046,7 @@
             disablekb: '1',
             playsinline: '1',
             modestbranding: '1',
-            enablejsapi: '1'
+            enablejsapi: 1
           });
           if (playerVars.origin) qs.set('origin', playerVars.origin);
           iframe.src = `https://www.youtube.com/embed/live_stream?${qs.toString()}`;
