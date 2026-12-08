@@ -1079,7 +1079,7 @@
       cursor: pointer;
     }
 
-    /* YouTube & Streamtape Video Stage inside custom player layout (retains real aspect ratio & clips host UI) */
+    /* YouTube & Streamtape Video Stage inside custom player layout */
     .yt-video-stage {
       position: relative;
       width: 100%;
@@ -1103,12 +1103,24 @@
       margin: 0 auto;
     }
 
-    .yt-video-stage iframe {
+    /* YouTube clips top/bottom chrome cleanly using 400% centered iframe */
+    .yt-player-wrapper .yt-video-stage iframe {
       position: absolute;
       top: -150%;
       left: 0;
       width: 100%;
       height: 400%;
+      border: 0;
+      display: block;
+      pointer-events: none;
+    }
+
+    /* Streamtape uses full 100%x100% embed frame so Plyr keeps exact native aspect ratio */
+    .st-player-wrapper .yt-video-stage iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
       border: 0;
       display: block;
       pointer-events: none;
@@ -1333,6 +1345,16 @@
       max-height: 100vh !important;
       aspect-ratio: var(--yt-aspect, 16 / 9) !important;
       margin: auto !important;
+    }
+
+    .st-player-wrapper:fullscreen .yt-video-stage,
+    .st-player-wrapper:-webkit-full-screen .yt-video-stage {
+      width: 100% !important;
+      max-width: 100% !important;
+      height: 100% !important;
+      max-height: 100% !important;
+      aspect-ratio: auto !important;
+      margin: 0 !important;
     }
 
     .cozy-player-wrapper:fullscreen .cozy-controls-bar,
@@ -2480,7 +2502,6 @@
         key: `st:${fileId}`,
         fileId,
         embedUrl: `https://${embedHost}/e/${encodeURIComponent(fileId)}`,
-        posterUrl: `https://thumb.tapecontent.net/thumb/${encodeURIComponent(fileId)}/thumb.jpg`,
         originalUrl: rawInput
       };
     }
@@ -3165,7 +3186,6 @@
     function buildStreamtapePlayerHtml(postId, stIdx, st) {
       const playerId = `st-player-${postId}-${stIdx}`;
       const mountId = `st-mount-${postId}-${stIdx}`;
-      const initialRatio = 16 / 9;
 
       return `
         <div>
@@ -3183,7 +3203,7 @@
               </button>
             </div>
             <div class="player-center-play"><i class="fa-solid fa-play"></i></div>
-            <div class="cozy-video-element yt-video-stage" style="--yt-aspect: 16 / 9; --yt-ratio: ${initialRatio};">
+            <div class="cozy-video-element yt-video-stage">
               <iframe
                 id="${mountId}"
                 src="${escapeHTML(st.embedUrl)}"
@@ -3191,9 +3211,7 @@
                 allowtransparency="true"
                 scrolling="no"
               ></iframe>
-              <div class="yt-poster-cover">
-                <img class="yt-poster-img" src="${escapeHTML(st.posterUrl)}" alt="" />
-              </div>
+              <div class="yt-poster-cover"></div>
               <div class="yt-interaction-shield"></div>
             </div>
             <div class="cozy-controls-bar">
@@ -3697,7 +3715,6 @@
 
     /* ================= STREAMTAPE CUSTOM VIDEO PLAYER ================= */
     function setupStreamtapePlayer(wrapper) {
-      const stage = wrapper.querySelector('.yt-video-stage');
       const mountId = wrapper.getAttribute('data-st-mount-id');
       const embedUrl = wrapper.getAttribute('data-st-embed-url');
       const iframe = document.getElementById(mountId);
@@ -3715,7 +3732,6 @@
       const controlsBar = wrapper.querySelector('.cozy-controls-bar');
       const shield = wrapper.querySelector('.yt-interaction-shield');
       const posterCover = wrapper.querySelector('.yt-poster-cover');
-      const posterImg = posterCover.querySelector('.yt-poster-img');
 
       let playerReady = false;
       let isPlaying = false;
@@ -3730,22 +3746,6 @@
 
       controlsBar.addEventListener('click', (e) => e.stopPropagation());
       errorOverlay.addEventListener('click', (e) => e.stopPropagation());
-
-      if (posterImg) {
-        posterImg.addEventListener('load', () => {
-          if (posterImg.naturalWidth > 0 && posterImg.naturalHeight > 0) {
-            const info = normalizeAspectRatio(posterImg.naturalWidth, posterImg.naturalHeight);
-            if (info && stage) {
-              stage.style.setProperty('--yt-aspect', info.aspectCss);
-              stage.style.setProperty('--yt-ratio', String(info.ratio));
-              posterImg.style.objectFit = 'contain';
-            }
-          }
-        });
-        posterImg.addEventListener('error', () => {
-          posterImg.style.display = 'none';
-        });
-      }
 
       function formatTime(seconds) {
         if (isNaN(seconds) || !isFinite(seconds) || seconds < 0) return '0:00';
