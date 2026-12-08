@@ -1079,6 +1079,58 @@
       cursor: pointer;
     }
 
+    /* YouTube Video Stage inside custom player layout */
+    .yt-video-stage {
+      position: relative;
+      aspect-ratio: 16 / 9;
+      background: #000000;
+      overflow: hidden;
+    }
+
+    .yt-video-stage iframe {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+      pointer-events: none;
+    }
+
+    .yt-poster-cover {
+      position: absolute;
+      inset: 0;
+      background: #000000;
+      z-index: 1;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+
+    .yt-poster-cover.is-hidden {
+      opacity: 0;
+    }
+
+    .yt-poster-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .yt-interaction-shield {
+      position: absolute;
+      inset: 0;
+      z-index: 2;
+      cursor: pointer;
+      background: transparent;
+    }
+
+    .cozy-player-wrapper:not(.is-hls) .hls-status-pill,
+    .cozy-player-wrapper:not(.is-hls) .hls-fs-chat-btn,
+    .cozy-player-wrapper:not(.is-hls) .hls-go-live-btn {
+      display: none;
+    }
+
     /* HLS Live Stream + Fullscreen-Only Live Chat Layout */
     .hls-live-layout {
       width: 100%;
@@ -1340,7 +1392,8 @@
 
     /* Fullscreen Auto-Hide UI when idle */
     .cozy-player-wrapper.fs-idle,
-    .cozy-player-wrapper.fs-idle .cozy-video-element {
+    .cozy-player-wrapper.fs-idle .cozy-video-element,
+    .cozy-player-wrapper.fs-idle .yt-interaction-shield {
       cursor: none;
     }
 
@@ -2035,7 +2088,8 @@
     `;
 
     function initDivcordChat(frame) {
-      if (!frame || typeof window.Divcord === 'undefined') return;
+      if (!frame || frame.dataset.divcordInitialized === '1' || typeof window.Divcord === 'undefined') return;
+      frame.dataset.divcordInitialized = '1';
       try {
         const bridge = window.Divcord.connect(frame);
         bridge.ready.then(() => {
@@ -2121,6 +2175,208 @@
         errorEl.style.display = 'block';
         input.focus();
       }
+    }
+
+    /* ================= YOUTUBE PARSER & IFRAME API LOADER ================= */
+    let ytApiPromise = null;
+    function ensureYouTubeApiReady() {
+      if (window.YT && typeof window.YT.Player === 'function') {
+        return Promise.resolve(window.YT);
+      }
+      if (ytApiPromise) return ytApiPromise;
+
+      ytApiPromise = new Promise((resolve) => {
+        const prevReady = window.onYouTubeIframeAPIReady;
+        window.onYouTubeIframeAPIReady = function () {
+          if (typeof prevReady === 'function') {
+            try { prevReady(); } catch (e) {}
+          }
+          resolve(window.YT);
+        };
+
+        if (!document.querySelector('script[src*="youtube.com/iframe_api"]')) {
+          const tag = document.createElement('script');
+          tag.src = 'https://www.youtube.com/iframe_api';
+          document.head.appendChild(tag);
+        }
+      });
+
+      return ytApiPromise;
+    }
+
+    function parseYouTubeSource(rawInput) {
+      if (!rawInput || typeof rawInput !== 'string') return null;
+      let candidate = rawInput.trim();
+      if (!candidate) return null;
+
+      if (/<iframe/i.test(candidate)) {
+        const srcMatch = candidate.match(/\bsrc\s*=\s*["']([^"']+)["']/i);
+        if (!srcMatch) return null;
+        candidate = srcMatch[1].trim();
+      }
+
+      if (candidate.startsWith('//')) {
+        candidate = 'https:' + candidate;
+      }
+
+      let parsed;
+      try {
+        parsed = new URL(candidate);
+      } catch (e) {
+        return null;
+      }
+
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      const isYouTubeHost =
+        host === 'youtu.be' ||
+        host === 'youtube.com' ||
+        host === 'm.youtube.com' ||
+        host === 'music.youtube.com' ||
+        host === 'youtube-nocookie.com' ||
+        host.endsWith('.youtube.com') ||
+        host.endsWith('.youtube-nocookie.com');
+
+      if (!isYouTubeHost) return null;
+
+      const path = parsed.pathname.replace(/\/+$/, '');
+      const parts = path.split('/').filter(Boolean);
+
+      if (host === 'youtu.be' && parts[0]) {
+        const videoId = parts[0];
+        if (!/^[A-Za-z0-9_-]{6,}$/.test(videoId)) return null;
+        return {
+          key: `yt:video:${videoId}`,
+          type: 'video',
+          videoId,
+          channelId: '',
+          isExplicitLiveUrl: false,
+          originalUrl: rawInput
+        };
+      }
+
+      if (path === '/embed/live_stream' && parsed.searchParams.get('channel')) {
+        const channelId = parsed.searchParams.get('channel').trim();
+        return {
+          key: `yt:channel:${channelId}`,
+          type: 'channel_live',
+          videoId: '',
+          channelId,
+          isExplicitLiveUrl: true,
+          originalUrl: rawInput
+        };
+      }
+
+      if (parts[0] === 'channel' && parts[1] && parts[2] === 'live') {
+        const channelId = parts[1].trim();
+        return {
+          key: `yt:channel:${channelId}`,
+          type: 'channel_live',
+          videoId: '',
+          channelId,
+          isExplicitLiveUrl: true,
+          originalUrl: rawInput
+        };
+      }
+
+      if (parts[0] === 'live' && parts[1]) {
+        const videoId = parts[1];
+        if (!/^[A-Za-z0-9_-]{6,}$/.test(videoId)) return null;
+        return {
+          key: `yt:video:${videoId}`,
+          type: 'video',
+          videoId,
+          channelId: '',
+          isExplicitLiveUrl: true,
+          originalUrl: rawInput
+        };
+      }
+
+      if ((parts[0] === 'embed' || parts[0] === 'shorts' || parts[0] === 'v') && parts[1]) {
+        const videoId = parts[1];
+        if (videoId === 'live_stream' && parsed.searchParams.get('channel')) {
+          const channelId = parsed.searchParams.get('channel').trim();
+          return {
+            key: `yt:channel:${channelId}`,
+            type: 'channel_live',
+            videoId: '',
+            channelId,
+            isExplicitLiveUrl: true,
+            originalUrl: rawInput
+          };
+        }
+        if (!/^[A-Za-z0-9_-]{6,}$/.test(videoId)) return null;
+        return {
+          key: `yt:video:${videoId}`,
+          type: 'video',
+          videoId,
+          channelId: '',
+          isExplicitLiveUrl: false,
+          originalUrl: rawInput
+        };
+      }
+
+      const vParam = parsed.searchParams.get('v');
+      if (vParam && /^[A-Za-z0-9_-]{6,}$/.test(vParam)) {
+        return {
+          key: `yt:video:${vParam}`,
+          type: 'video',
+          videoId: vParam,
+          channelId: '',
+          isExplicitLiveUrl: false,
+          originalUrl: rawInput
+        };
+      }
+
+      return null;
+    }
+
+    function extractYouTubeFromContent(text) {
+      if (!text) return { cleanedText: '', youtubeSources: [] };
+      const youtubeSources = [];
+      const seenKeys = new Set();
+
+      function pushSource(yt) {
+        if (yt && !seenKeys.has(yt.key)) {
+          seenKeys.add(yt.key);
+          youtubeSources.push(yt);
+        }
+      }
+
+      // 1. Extract any YouTube <iframe> embeds and strip them from text
+      let working = text.replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, (match) => {
+        const yt = parseYouTubeSource(match);
+        if (yt) {
+          pushSource(yt);
+          return '';
+        }
+        return match;
+      });
+
+      // 2. Extract standalone YouTube URL lines and remove those standalone URL lines
+      const lines = working.split(/\r?\n/);
+      const keptLines = [];
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed && /^https?:\/\/[^\s<>"']+$/i.test(trimmed)) {
+          const yt = parseYouTubeSource(trimmed);
+          if (yt) {
+            pushSource(yt);
+            continue;
+          }
+        }
+        keptLines.push(line);
+      }
+      working = keptLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+
+      // 3. Also detect inline YouTube URLs in the remaining text without altering text
+      const inlineMatches = working.match(/https?:\/\/(?:[\w-]+\.)?(?:youtube\.com|youtube-nocookie\.com|youtu\.be)\/[^\s<>"')]+/gi) || [];
+      inlineMatches.forEach(url => {
+        const cleanUrl = url.replace(/[.,!?;:]+$/, '');
+        const yt = parseYouTubeSource(cleanUrl);
+        if (yt) pushSource(yt);
+      });
+
+      return { cleanedText: working, youtubeSources };
     }
 
     /* ================= HLS, LIVE PROFILE & MULTITHREADED STREAMING ENGINE ================= */
@@ -2319,6 +2575,11 @@
       const wrapper = document.getElementById('profileAvatarWrapper');
       if (!wrapper) return;
       wrapper.classList.toggle('is-live', Boolean(isLive));
+    }
+
+    function refreshProfileLiveStatus() {
+      const hasLivePost = Boolean(document.querySelector('#feedList .cozy-player-wrapper.is-hls'));
+      setProfileLiveStatus(hasLivePost);
     }
 
     /* ================= FULLSCREEN UI AUTO-HIDE ================= */
@@ -2558,6 +2819,81 @@
       return escapeHTML(mdText || '');
     }
 
+    function buildYouTubePlayerHtml(postId, ytIdx, yt, chatFrameId) {
+      const playerId = `yt-player-${postId}-${ytIdx}`;
+      const layoutId = `yt-layout-${postId}-${ytIdx}`;
+      const mountId = `yt-mount-${postId}-${ytIdx}`;
+      const initialLive = Boolean(yt.isExplicitLiveUrl);
+      const posterHtml = yt.videoId
+        ? `<img class="yt-poster-img" src="https://i.ytimg.com/vi/${escapeHTML(yt.videoId)}/maxresdefault.jpg" alt="" />`
+        : '';
+
+      return `
+        <div class="hls-live-layout yt-live-layout" id="${layoutId}">
+          <div
+            class="cozy-player-wrapper yt-player-wrapper${initialLive ? ' is-hls' : ''}"
+            id="${playerId}"
+            data-yt-type="${escapeHTML(yt.type)}"
+            data-yt-video-id="${escapeHTML(yt.videoId)}"
+            data-yt-channel-id="${escapeHTML(yt.channelId)}"
+            data-yt-explicit-live="${initialLive ? '1' : '0'}"
+            data-yt-mount-id="${mountId}"
+          >
+            <div class="hls-status-pill">
+              <span class="hls-dot"></span>
+              <span class="hls-status-text">LIVE</span>
+            </div>
+            <div class="hls-error-overlay">
+              <div class="hls-error-msg">Stream is offline or unreachable.</div>
+              <button type="button" class="hls-retry-btn">
+                <i class="fa-solid fa-rotate-right"></i> Retry Stream
+              </button>
+            </div>
+            <div class="player-center-play"><i class="fa-solid fa-play"></i></div>
+            <div class="cozy-video-element yt-video-stage">
+              <div id="${mountId}"></div>
+              <div class="yt-poster-cover">${posterHtml}</div>
+              <div class="yt-interaction-shield"></div>
+            </div>
+            <button type="button" class="hls-fs-chat-btn" title="Open Live Chat" aria-label="Open Live Chat">
+              <i class="fa-solid fa-comments"></i>
+            </button>
+            <div class="cozy-controls-bar">
+              <div class="progress-track"><div class="progress-fill${initialLive ? ' is-live' : ''}" style="width: ${initialLive ? '100%' : '0%'};"></div></div>
+              <div class="controls-row">
+                <div class="controls-left">
+                  <button class="cozy-ctrl-btn btn-play-toggle" title="Play / Pause"><i class="fa-solid fa-play"></i></button>
+                  <button class="cozy-ctrl-btn btn-mute-toggle" title="Mute / Unmute"><i class="fa-solid fa-volume-high"></i></button>
+                  <span class="time-readout">${initialLive ? '● LIVE' : '0:00 / 0:00'}</span>
+                  <button type="button" class="hls-go-live-btn" title="Jump to Live Edge">GO LIVE</button>
+                </div>
+                <div class="controls-right">
+                  <button class="cozy-ctrl-btn btn-fs-toggle" title="Fullscreen"><i class="fa-solid fa-expand"></i></button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="hls-chat-panel">
+            <div class="hls-chat-header">
+              <span class="hls-chat-title">
+                <span class="hls-dot"></span> LIVE CHAT
+              </span>
+              <button type="button" class="hls-chat-minimize-btn" title="Minimize Chat" aria-label="Minimize Chat">
+                <i class="fa-solid fa-window-minimize"></i>
+              </button>
+            </div>
+            <iframe
+              id="${chatFrameId}"
+              class="divcord-chat-frame"
+              data-chat-src="https://funsies.divcord.gg/embed/live"
+              title="Divcord Live Chat"
+              allow="clipboard-write"
+            ></iframe>
+          </div>
+        </div>
+      `;
+    }
+
     /* ================= FEED LOADER & RENDERER ================= */
     async function loadPosts() {
       const feedList = document.getElementById('feedList');
@@ -2609,13 +2945,6 @@
     function renderFeedPosts() {
       const feedList = document.getElementById('feedList');
       const memberUnlocked = isCurrentVisitorMember();
-
-      const hasVisibleHlsPost = cachedPosts.some(post => {
-        const { isMembersOnly } = parsePostContent(post);
-        if (isMembersOnly && !memberUnlocked) return false;
-        return parseVideoUrls(post.video_url).some(isHlsUrl);
-      });
-      setProfileLiveStatus(hasVisibleHlsPost);
 
       let divcordIdAssigned = false;
       feedList.innerHTML = '';
@@ -2682,7 +3011,8 @@
           return;
         }
 
-        const contentHtml = isMarkdown ? renderMarkdown(cleanText) : escapeHTML(cleanText);
+        const { cleanedText, youtubeSources: contentYouTube } = extractYouTubeFromContent(cleanText);
+        const contentHtml = isMarkdown ? renderMarkdown(cleanedText) : escapeHTML(cleanedText);
         const contentClass = isMarkdown ? 'post-content markdown-body' : 'post-content';
         const images = parseImageUrls(post.image_url);
         postImagesMap[post.id] = images;
@@ -2734,17 +3064,48 @@
           `;
         }
 
-        const videoUrls = parseVideoUrls(post.video_url);
-        if (videoUrls.length > 0) {
+        const rawVideoEntries = parseVideoUrls(post.video_url);
+        const directVideoUrls = [];
+        const ytEntries = [];
+        const seenYtKeys = new Set();
+
+        rawVideoEntries.forEach(entry => {
+          const yt = parseYouTubeSource(entry);
+          if (yt) {
+            if (!seenYtKeys.has(yt.key)) {
+              seenYtKeys.add(yt.key);
+              ytEntries.push(yt);
+            }
+          } else {
+            directVideoUrls.push(entry);
+          }
+        });
+
+        contentYouTube.forEach(yt => {
+          if (!seenYtKeys.has(yt.key)) {
+            seenYtKeys.add(yt.key);
+            ytEntries.push(yt);
+          }
+        });
+
+        if (ytEntries.length > 0) {
+          ytEntries.forEach((yt, ytIdx) => {
+            const chatFrameId = !divcordIdAssigned ? 'divcord-chat' : `divcord-chat-yt-${post.id}-${ytIdx}`;
+            divcordIdAssigned = true;
+            mediaHtml += buildYouTubePlayerHtml(post.id, ytIdx, yt, chatFrameId);
+          });
+        }
+
+        if (directVideoUrls.length > 0) {
           const playerId = `player-${post.id}`;
-          const encodedUrls = escapeHTML(JSON.stringify(videoUrls));
-          if (videoUrls.some(isHlsUrl)) {
+          const encodedUrls = escapeHTML(JSON.stringify(directVideoUrls));
+          if (directVideoUrls.some(isHlsUrl)) {
             const chatFrameId = !divcordIdAssigned ? 'divcord-chat' : `divcord-chat-${post.id}`;
             divcordIdAssigned = true;
 
             mediaHtml += `
               <div class="hls-live-layout" id="hls-layout-${post.id}">
-                <div class="cozy-player-wrapper is-hls" id="${playerId}" data-hls-url="${escapeHTML(videoUrls[0])}" data-hls-urls="${encodedUrls}">
+                <div class="cozy-player-wrapper is-hls" id="${playerId}" data-hls-url="${escapeHTML(directVideoUrls[0])}" data-hls-urls="${encodedUrls}">
                   <div class="hls-status-pill">
                     <span class="hls-dot"></span>
                     <span class="hls-status-text">LIVE</span>
@@ -2795,7 +3156,7 @@
               </div>
             `;
           } else {
-            const initialSrcAttr = videoUrls.length === 1 ? `src="${escapeHTML(videoUrls[0])}"` : '';
+            const initialSrcAttr = directVideoUrls.length === 1 ? `src="${escapeHTML(directVideoUrls[0])}"` : '';
             mediaHtml += `
               <div>
                 <div class="cozy-player-wrapper" id="${playerId}" data-video-urls="${encodedUrls}">
@@ -2824,6 +3185,10 @@
           ? `<span class="members-pill unlocked"><i class="fa-solid fa-unlock"></i> Members Unlocked</span>`
           : '';
 
+        const contentBlockHtml = cleanedText.trim().length > 0
+          ? `<div class="${contentClass}">${contentHtml}</div>`
+          : '';
+
         shell.innerHTML = `
           <article class="slide-card post-card-inner" data-id="${post.id}" data-votes="${post.votes}">
             <div class="post-header">
@@ -2840,7 +3205,7 @@
               </div>
               ${headerBadgeHtml}
             </div>
-            <div class="${contentClass}">${contentHtml}</div>
+            ${contentBlockHtml}
             ${mediaHtml}
             <div class="post-footer">
               <div class="vote-pill">
@@ -2876,8 +3241,10 @@
       });
 
       document.querySelectorAll('.post-carousel').forEach(setupCarousel);
-      document.querySelectorAll('.cozy-player-wrapper:not(.is-hls)').forEach(setupVideoPlayer);
-      document.querySelectorAll('.hls-live-layout').forEach(setupHlsPlayer);
+      document.querySelectorAll('.cozy-player-wrapper:not(.is-hls):not(.yt-player-wrapper)').forEach(setupVideoPlayer);
+      document.querySelectorAll('.hls-live-layout:not(.yt-live-layout)').forEach(setupHlsPlayer);
+      document.querySelectorAll('.yt-live-layout').forEach(setupYouTubePlayer);
+      refreshProfileLiveStatus();
     }
 
     /* ================= INSTAGRAM CAROUSEL CONTROLLER ================= */
@@ -2999,6 +3366,464 @@
       countEl.textContent = newTotal;
 
       await supabaseClient.from('posts').update({ votes: newTotal }).eq('id', postId);
+    }
+
+    /* ================= YOUTUBE CUSTOM VIDEO & LIVE PLAYER ================= */
+    function setupYouTubePlayer(hlsLayout) {
+      const wrapper = hlsLayout.querySelector('.yt-player-wrapper');
+      const chatFrame = hlsLayout.querySelector('.divcord-chat-frame');
+      const chatToggleBtn = hlsLayout.querySelector('.hls-fs-chat-btn');
+      const chatMinimizeBtn = hlsLayout.querySelector('.hls-chat-minimize-btn');
+
+      const ytType = wrapper.getAttribute('data-yt-type');
+      const ytVideoId = wrapper.getAttribute('data-yt-video-id');
+      const ytChannelId = wrapper.getAttribute('data-yt-channel-id');
+      const explicitLive = wrapper.getAttribute('data-yt-explicit-live') === '1';
+      const mountId = wrapper.getAttribute('data-yt-mount-id');
+
+      const playBtn = wrapper.querySelector('.btn-play-toggle');
+      const centerPlay = wrapper.querySelector('.player-center-play');
+      const muteBtn = wrapper.querySelector('.btn-mute-toggle');
+      const fsBtn = wrapper.querySelector('.btn-fs-toggle');
+      const track = wrapper.querySelector('.progress-track');
+      const fill = wrapper.querySelector('.progress-fill');
+      const timeText = wrapper.querySelector('.time-readout');
+      const goLiveBtn = wrapper.querySelector('.hls-go-live-btn');
+      const errorOverlay = wrapper.querySelector('.hls-error-overlay');
+      const errorMsg = wrapper.querySelector('.hls-error-msg');
+      const retryBtn = wrapper.querySelector('.hls-retry-btn');
+      const controlsBar = wrapper.querySelector('.cozy-controls-bar');
+      const shield = wrapper.querySelector('.yt-interaction-shield');
+      const posterCover = wrapper.querySelector('.yt-poster-cover');
+
+      let player = null;
+      let playerReady = false;
+      let isLiveStream = explicitLive;
+      let isPlaying = false;
+      let isScrubbing = false;
+      let pendingAction = null;
+      let progressTimer = null;
+
+      const fsAutoHide = setupFullscreenAutoHide(wrapper, hlsLayout, () => isScrubbing);
+
+      controlsBar.addEventListener('click', (e) => e.stopPropagation());
+      errorOverlay.addEventListener('click', (e) => e.stopPropagation());
+
+      function attachPosterFallbacks(imgEl, vid) {
+        if (!imgEl || !vid) return;
+        imgEl.addEventListener('load', () => {
+          if (imgEl.naturalWidth <= 120 && imgEl.src.includes('maxresdefault.jpg')) {
+            imgEl.src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+          }
+        });
+        imgEl.addEventListener('error', () => {
+          if (imgEl.src.includes('maxresdefault.jpg')) {
+            imgEl.src = `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`;
+          }
+        });
+      }
+
+      const initialPosterImg = posterCover.querySelector('.yt-poster-img');
+      if (initialPosterImg && ytVideoId) {
+        attachPosterFallbacks(initialPosterImg, ytVideoId);
+      }
+
+      function ensurePosterForVideoId(vid) {
+        if (!vid || posterCover.querySelector('.yt-poster-img')) return;
+        const img = document.createElement('img');
+        img.className = 'yt-poster-img';
+        img.alt = '';
+        img.src = `https://i.ytimg.com/vi/${vid}/maxresdefault.jpg`;
+        attachPosterFallbacks(img, vid);
+        posterCover.appendChild(img);
+      }
+
+      function ensureChatInitialized() {
+        if (!chatFrame) return;
+        if (!chatFrame.getAttribute('src')) {
+          const chatSrc = chatFrame.getAttribute('data-chat-src');
+          if (chatSrc) chatFrame.setAttribute('src', chatSrc);
+        }
+        initDivcordChat(chatFrame);
+      }
+
+      if (isLiveStream) {
+        ensureChatInitialized();
+      }
+
+      if (chatToggleBtn) {
+        chatToggleBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          ensureChatInitialized();
+          hlsLayout.classList.add('fs-chat-open');
+        });
+      }
+
+      if (chatMinimizeBtn) {
+        chatMinimizeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          hlsLayout.classList.remove('fs-chat-open');
+        });
+      }
+
+      function formatTime(seconds) {
+        if (isNaN(seconds) || !isFinite(seconds) || seconds < 0) return '0:00';
+        const m = Math.floor(seconds / 60);
+        const s = Math.floor(seconds % 60);
+        return `${m}:${s < 10 ? '0' : ''}${s}`;
+      }
+
+      function showStreamError(message) {
+        errorMsg.textContent = message || 'Video is unavailable or stream is offline.';
+        errorOverlay.classList.add('active');
+      }
+
+      function hideStreamError() {
+        errorOverlay.classList.remove('active');
+      }
+
+      function setLiveMode(live) {
+        isLiveStream = Boolean(live);
+        wrapper.classList.toggle('is-hls', isLiveStream);
+
+        if (isLiveStream) {
+          fill.classList.add('is-live');
+          if (!isPlaying) {
+            fill.style.width = '100%';
+            timeText.textContent = '● LIVE';
+          }
+          ensureChatInitialized();
+        } else {
+          fill.classList.remove('is-live');
+          goLiveBtn.classList.remove('visible');
+          if (playerReady && typeof player.getDuration === 'function') {
+            const dur = player.getDuration();
+            const cur = player.getCurrentTime ? player.getCurrentTime() : 0;
+            if (dur > 0) {
+              fill.style.width = `${Math.max(0, Math.min(100, (cur / dur) * 100))}%`;
+              timeText.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+            } else {
+              timeText.textContent = '0:00 / 0:00';
+            }
+          } else {
+            timeText.textContent = '0:00 / 0:00';
+          }
+        }
+
+        refreshProfileLiveStatus();
+      }
+
+      function syncYouTubeLiveStatus() {
+        if (!player || !playerReady) return;
+        try {
+          if (typeof player.getVideoData === 'function') {
+            const vd = player.getVideoData();
+            if (vd) {
+              if (vd.video_id) {
+                ensurePosterForVideoId(vd.video_id);
+              }
+              if (typeof vd.isLive === 'boolean') {
+                if (vd.isLive !== isLiveStream) {
+                  setLiveMode(vd.isLive);
+                }
+              }
+              if (ytType === 'channel_live' && vd.isPlayable === false) {
+                setLiveMode(false);
+                showStreamError('Channel is not currently live.');
+              }
+            }
+          }
+        } catch (e) {}
+      }
+
+      function updatePlayState(playing) {
+        isPlaying = playing;
+        if (playing) {
+          wrapper.classList.add('playing');
+          playBtn.innerHTML = '<i class="fa-solid fa-pause"></i>';
+        } else {
+          wrapper.classList.remove('playing');
+          playBtn.innerHTML = '<i class="fa-solid fa-play"></i>';
+        }
+      }
+
+      function startProgressLoop() {
+        if (progressTimer) return;
+        progressTimer = setInterval(updateProgressUI, 400);
+      }
+
+      function stopProgressLoop() {
+        if (progressTimer) {
+          clearInterval(progressTimer);
+          progressTimer = null;
+        }
+      }
+
+      function updateProgressUI() {
+        if (!player || !playerReady || isScrubbing) return;
+        try {
+          const dur = typeof player.getDuration === 'function' ? player.getDuration() : 0;
+          const cur = typeof player.getCurrentTime === 'function' ? player.getCurrentTime() : 0;
+
+          if (isLiveStream) {
+            const behind = dur > 0 ? Math.max(0, dur - cur) : 0;
+            if (dur > 0 && (behind > 12 || !isPlaying)) {
+              goLiveBtn.classList.add('visible');
+              timeText.textContent = `-${formatTime(behind)} BEHIND`;
+            } else {
+              goLiveBtn.classList.remove('visible');
+              timeText.textContent = '● LIVE';
+            }
+            if (dur > 0) {
+              fill.style.width = `${Math.max(0, Math.min(100, (cur / dur) * 100))}%`;
+            } else {
+              fill.style.width = '100%';
+            }
+          } else if (dur > 0) {
+            fill.style.width = `${Math.max(0, Math.min(100, (cur / dur) * 100))}%`;
+            timeText.textContent = `${formatTime(cur)} / ${formatTime(dur)}`;
+          }
+        } catch (e) {}
+      }
+
+      function togglePlay() {
+        hideStreamError();
+        if (!playerReady || !player) {
+          pendingAction = 'play';
+          return;
+        }
+        try {
+          const state = player.getPlayerState();
+          if (state === window.YT.PlayerState.PLAYING || state === window.YT.PlayerState.BUFFERING) {
+            player.pauseVideo();
+          } else {
+            if (isLiveStream) {
+              const dur = player.getDuration ? player.getDuration() : 0;
+              const cur = player.getCurrentTime ? player.getCurrentTime() : 0;
+              if (dur > 0 && Math.abs(dur - cur) > 10) {
+                player.seekTo(dur, true);
+              }
+            }
+            player.playVideo();
+          }
+        } catch (e) {}
+      }
+
+      function jumpToLiveEdge() {
+        if (!player || !playerReady) return;
+        try {
+          const dur = player.getDuration ? player.getDuration() : 0;
+          if (dur > 0) {
+            player.seekTo(dur, true);
+          }
+          player.playVideo();
+          goLiveBtn.classList.remove('visible');
+        } catch (e) {}
+      }
+
+      playBtn.addEventListener('click', togglePlay);
+      centerPlay.addEventListener('click', togglePlay);
+      shield.addEventListener('click', () => {
+        if (fsAutoHide.shouldIgnoreVideoClick()) return;
+        togglePlay();
+      });
+      goLiveBtn.addEventListener('click', jumpToLiveEdge);
+
+      muteBtn.addEventListener('click', () => {
+        if (!player || !playerReady) return;
+        try {
+          if (player.isMuted()) {
+            player.unMute();
+            muteBtn.innerHTML = '<i class="fa-solid fa-volume-high"></i>';
+          } else {
+            player.mute();
+            muteBtn.innerHTML = '<i class="fa-solid fa-volume-xmark"></i>';
+          }
+        } catch (e) {}
+      });
+
+      function handleSeek(e) {
+        if (!player || !playerReady) return;
+        const dur = player.getDuration ? player.getDuration() : 0;
+        if (!dur || !isFinite(dur)) return;
+
+        const rect = track.getBoundingClientRect();
+        const clientX = e.clientX || (e.touches && e.touches[0].clientX);
+        const pos = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        const targetTime = pos * dur;
+        fill.style.width = `${pos * 100}%`;
+        player.seekTo(targetTime, true);
+        if (!isLiveStream) {
+          timeText.textContent = `${formatTime(targetTime)} / ${formatTime(dur)}`;
+        }
+      }
+
+      track.addEventListener('mousedown', (e) => {
+        isScrubbing = true;
+        handleSeek(e);
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (isScrubbing) handleSeek(e);
+      });
+      window.addEventListener('mouseup', () => {
+        isScrubbing = false;
+      });
+
+      fsBtn.addEventListener('click', () => {
+        const fsTarget = isLiveStream ? hlsLayout : wrapper;
+        const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+        if (!fsEl) {
+          if (fsTarget.requestFullscreen) {
+            fsTarget.requestFullscreen();
+          } else if (fsTarget.webkitRequestFullscreen) {
+            fsTarget.webkitRequestFullscreen();
+          }
+        } else {
+          if (document.exitFullscreen) {
+            document.exitFullscreen();
+          } else if (document.webkitExitFullscreen) {
+            document.webkitExitFullscreen();
+          }
+        }
+      });
+
+      function updateFsIcon() {
+        const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+        const isFs = fsEl === hlsLayout || fsEl === wrapper;
+        fsBtn.innerHTML = isFs
+          ? '<i class="fa-solid fa-compress"></i>'
+          : '<i class="fa-solid fa-expand"></i>';
+      }
+
+      document.addEventListener('fullscreenchange', updateFsIcon);
+      document.addEventListener('webkitfullscreenchange', updateFsIcon);
+
+      retryBtn.addEventListener('click', () => {
+        hideStreamError();
+        if (player && playerReady) {
+          try {
+            if (ytType === 'video' && ytVideoId) {
+              player.loadVideoById(ytVideoId);
+            } else {
+              player.playVideo();
+            }
+          } catch (e) {}
+        }
+      });
+
+      ensureYouTubeApiReady().then((YT) => {
+        const playerVars = {
+          controls: 0,
+          rel: 0,
+          iv_load_policy: 3,
+          fs: 0,
+          disablekb: 1,
+          playsinline: 1,
+          modestbranding: 1,
+          enablejsapi: 1
+        };
+
+        if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+          playerVars.origin = window.location.origin;
+        }
+
+        const onPlayerReady = () => {
+          playerReady = true;
+          hideStreamError();
+          syncYouTubeLiveStatus();
+          setTimeout(syncYouTubeLiveStatus, 450);
+          setTimeout(syncYouTubeLiveStatus, 1500);
+          updateProgressUI();
+
+          if (pendingAction === 'play') {
+            pendingAction = null;
+            player.playVideo();
+          }
+        };
+
+        const onPlayerStateChange = (event) => {
+          const st = event.data;
+          syncYouTubeLiveStatus();
+
+          if (st === YT.PlayerState.PLAYING) {
+            hideStreamError();
+            posterCover.classList.add('is-hidden');
+            updatePlayState(true);
+            startProgressLoop();
+            updateProgressUI();
+          } else if (st === YT.PlayerState.BUFFERING) {
+            posterCover.classList.add('is-hidden');
+          } else if (st === YT.PlayerState.PAUSED) {
+            updatePlayState(false);
+            stopProgressLoop();
+            updateProgressUI();
+            if (isLiveStream) goLiveBtn.classList.add('visible');
+          } else if (st === YT.PlayerState.ENDED) {
+            posterCover.classList.remove('is-hidden');
+            updatePlayState(false);
+            stopProgressLoop();
+            if (!isLiveStream) fill.style.width = '0%';
+          } else if (st === YT.PlayerState.UNSTARTED || st === YT.PlayerState.CUED) {
+            posterCover.classList.remove('is-hidden');
+            updatePlayState(false);
+            stopProgressLoop();
+          }
+        };
+
+        const onPlayerError = () => {
+          stopProgressLoop();
+          updatePlayState(false);
+          posterCover.classList.remove('is-hidden');
+          if (ytType === 'channel_live') {
+            setLiveMode(false);
+            showStreamError('Channel live stream is currently offline.');
+          } else {
+            showStreamError('This YouTube video cannot be embedded or is unavailable.');
+          }
+        };
+
+        if (ytType === 'channel_live' && ytChannelId) {
+          const stage = wrapper.querySelector('.yt-video-stage');
+          const mountNode = document.getElementById(mountId);
+          const iframe = document.createElement('iframe');
+          iframe.id = mountId;
+          iframe.allow = 'autoplay; encrypted-media; picture-in-picture';
+          const qs = new URLSearchParams({
+            channel: ytChannelId,
+            controls: '0',
+            rel: '0',
+            iv_load_policy: '3',
+            fs: '0',
+            disablekb: '1',
+            playsinline: '1',
+            modestbranding: '1',
+            enablejsapi: '1'
+          });
+          if (playerVars.origin) qs.set('origin', playerVars.origin);
+          iframe.src = `https://www.youtube.com/embed/live_stream?${qs.toString()}`;
+          if (mountNode && mountNode.parentNode === stage) {
+            stage.replaceChild(iframe, mountNode);
+          }
+
+          player = new YT.Player(mountId, {
+            events: {
+              onReady: onPlayerReady,
+              onStateChange: onPlayerStateChange,
+              onError: onPlayerError
+            }
+          });
+        } else {
+          player = new YT.Player(mountId, {
+            videoId: ytVideoId,
+            playerVars,
+            events: {
+              onReady: onPlayerReady,
+              onStateChange: onPlayerStateChange,
+              onError: onPlayerError
+            }
+          });
+        }
+      });
     }
 
     /* ================= HLS LIVE VIDEO PLAYER (WITH MULTITHREADED MIRRORS) ================= */
